@@ -24,6 +24,30 @@ sites = await client.sites_return()
 sites = client.sync.sites_return()
 ```
 
+### Interactive (user delegated) auth
+
+As an alternative to app-only credentials, the client can act as a signed-in user. Useful for one-off scripts where your own account has access you don't want to grant the app registration. Effective access is limited to what both your user and the app's delegated permissions allow.
+
+Requires the optional extra: `pip install grafap[interactive]`
+
+```python
+client = GrafapClient.interactive(
+    tenant_id="...",
+    client_id="...",
+    sp_site="contoso",  # tenant name, only needed for Sharepoint REST functions
+)
+
+# First call opens the browser for sign-in, later calls (Graph and Sharepoint REST) reuse it
+sites = client.sync.sites_return()
+```
+
+Pass `device_code=True` on machines without a browser (e.g. over SSH), a code is printed to enter at <https://microsoft.com/devicelogin>. Tokens are held in memory only, so each new script run signs in again.
+
+App registration setup (one-time):
+
+- Authentication, add a "Mobile and desktop applications" platform with redirect URI `http://localhost`. For device code flow, also enable "Allow public client flows".
+- API permissions, add **delegated** permissions: Microsoft Graph `Sites.ReadWrite.All` (plus `User.Read.All` if using `ad_users_return`) and SharePoint `AllSites.Write` (or `AllSites.FullControl`). Depending on tenant consent policy, an admin may need to grant consent.
+
 Can run untit tests with `uv run pytest tests -v` when in the project root. Integration tests require real Graph API credentials and network access, so they are marked with `@pytest.mark.integration` and can be run separately with `uv run pytest tests -v -m integration`.
 
 ## Configuration
@@ -34,6 +58,7 @@ The Sharepoint REST API, however requires using a client certificate. The Sharep
 
 - "ensuring" a user in a sharepoint site.
 - downloading an attachment from a sharepoint list item
+- deleting a version from a sharepoint list item's version history
 
 ### MS Graph Vars
 

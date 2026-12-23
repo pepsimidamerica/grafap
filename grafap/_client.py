@@ -17,12 +17,19 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
 import httpx2 as httpx
 import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs12
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
+
 from grafap._constants import (
     DEFAULT_TIMEOUT,
     FILE_OPERATION_TIMEOUT,
@@ -30,12 +37,6 @@ from grafap._constants import (
     ODATA_NEXT_LINK,
     ODATA_VALUE,
     USER_INFO_LIST_NAME,
-)
-from tenacity import (
-    retry,
-    retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential,
 )
 
 logger = logging.getLogger(__name__)
@@ -198,6 +199,10 @@ class GrafapClient:
 
         self._http_client: httpx.AsyncClient | None = None
 
+        # Set by interactive(), when present tokens come from a signed-in user
+        self._msal_app: Any = None
+        self._device_code = False
+
     @property
     def sync(self) -> _SyncProxy:
         """
@@ -249,6 +254,85 @@ class GrafapClient:
             sp_site=os.environ.get("SP_SITE"),
         )
 
+    @classmethod
+    def interactive(
+        cls,
+        tenant_id: str,
+        client_id: str,
+        sp_site: str | None = None,
+        device_code: bool = False,
+    ) -> "GrafapClient":
+        """
+        Build a GrafapClient that uses delegated (signed-in user) permissions
+        instead of app-only credentials. The first API call prompts for sign-in
+        in the browser, later Graph and SharePoint tokens are acquired silently.
+        Requires the optional msal dependency, pip install grafap[interactive].
+
+        :param tenant_id: Azure AD tenant ID.
+        :type tenant_id: str
+        :param client_id: Application (client) ID of an app registration with a
+            "Mobile and desktop applications" platform and redirect URI http://localhost.
+        :type client_id: str
+        :param sp_site: SharePoint tenant name, needed only for SharePoint REST functions.
+        :type sp_site: str | None
+        :param device_code: Use the device code flow instead of opening a browser,
+            for machines without one (e.g. over SSH).
+        :type device_code: bool
+        :return: A client authenticating as the signed-in user.
+        :rtype: GrafapClient
+        :raises ImportError: If msal is not installed.
+        """
+        try:
+            import msal
+        except ImportError as e:
+            raise ImportError(
+                "Interactive auth requires msal, install with: pip install grafap[interactive]"
+            ) from e
+
+        client = cls(tenant_id=tenant_id, client_id=client_id, sp_site=sp_site)
+        client._msal_app = msal.PublicClientApplication(
+            client_id,
+            authority=f"{client._graph_login_base_url}{tenant_id}",
+        )
+        client._device_code = device_code
+        return client
+
+    def _acquire_user_token(self, scope: str) -> dict:
+        """
+        Get a delegated token for *scope* via MSAL. Uses the cached account and
+        refresh token when possible, otherwise prompts the user to sign in.
+
+        :param scope: Resource scope, e.g. https://graph.microsoft.com/.default
+        :type scope: str
+        :return: MSAL result containing access_token and expires_in.
+        :rtype: dict
+        :raises Exception: If sign-in fails.
+        """
+        app = self._msal_app
+        scopes = [scope]
+        accounts = app.get_accounts()
+        result = (
+            app.acquire_token_silent(scopes, account=accounts[0]) if accounts else None
+        )
+
+        if not result:
+            if self._device_code:
+                flow = app.initiate_device_flow(scopes=scopes)
+                if "user_code" not in flow:
+                    raise Exception(f"Failed to start device code flow: {flow}")
+                # Warning level so the sign-in instructions show without logging config
+                logger.warning(flow["message"])
+                result = app.acquire_token_by_device_flow(flow)
+            else:
+                logger.info("Opening browser for Microsoft sign-in...")
+                result = app.acquire_token_interactive(scopes)
+
+        if "access_token" not in result:
+            raise Exception(
+                f"User sign-in failed: {result.get('error')}, {result.get('error_description')}"
+            )
+        return result
+
     async def _get_http_client(self) -> httpx.AsyncClient:
         """
         Lazily create shared httpx.AsyncClient.
@@ -268,6 +352,15 @@ class GrafapClient:
             and self._graph_token_expires_at
             and self._graph_token_expires_at > now
         ):
+            return self._graph_token
+
+        if self._msal_app:
+            # Runs in a thread since sign-in blocks waiting on the browser
+            data = await asyncio.to_thread(self._acquire_user_token, self._graph_scopes)
+            self._graph_token = data["access_token"]
+            self._graph_token_expires_at = now + timedelta(
+                seconds=float(data["expires_in"])
+            )
             return self._graph_token
 
         logger.info("Getting Microsoft Graph bearer token...")
@@ -305,6 +398,16 @@ class GrafapClient:
             and self._sp_token_expires_at
             and self._sp_token_expires_at > now
         ):
+            return self._sp_token
+
+        if self._msal_app:
+            if not self._sp_scopes:
+                raise Exception("sp_site is required for SharePoint REST API calls.")
+            data = await asyncio.to_thread(self._acquire_user_token, self._sp_scopes)
+            self._sp_token = data["access_token"]
+            self._sp_token_expires_at = now + timedelta(
+                seconds=float(data["expires_in"])
+            )
             return self._sp_token
 
         if not self._sp_certificate_path or not self._sp_certificate_password:
@@ -454,10 +557,10 @@ class GrafapClient:
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
-            logger.error(f"HTTP {e.response.status_code} error, {context}: {e}")
-            raise Exception(
-                f"HTTP {e.response.status_code} error, {context}: {e}"
-            ) from e
+            # Body holds the API's actual reason (e.g. accessDenied, missing scope)
+            msg = f"HTTP {e.response.status_code} error, {context}: {e}\n{e.response.text}"
+            logger.error(msg)
+            raise Exception(msg) from e
         except (httpx.ConnectError, httpx.TimeoutException) as e:
             logger.error(f"Connection error during {context}: {e}")
             raise
@@ -672,6 +775,119 @@ class GrafapClient:
             url=url,
             context="update sharepoint list item",
             json=field_data,
+        )
+
+    async def list_item_versions_return(
+        self, site_id: str, list_id: str, item_id: str
+    ) -> list[dict]:
+        """
+        Get the version history of a SharePoint list item. Field values are not
+        included, use list_item_version_return to get those for a version.
+
+        :param site_id: The site ID.
+        :type site_id: str
+        :param list_id: The list ID.
+        :type list_id: str
+        :param item_id: The item ID.
+        :type item_id: str
+        :return: List of version resources (id is the version label, e.g. "3.0").
+        :rtype: list[dict]
+        """
+        url = (
+            f"{self._graph_base_url}{site_id}/lists/{list_id}/items/{item_id}/versions"
+        )
+        return await self._get_paginated(
+            url, context="get sharepoint list item versions"
+        )
+
+    async def list_item_version_return(
+        self, site_id: str, list_id: str, item_id: str, version_id: str
+    ) -> dict:
+        """
+        Get a specific version of a SharePoint list item, including its field values.
+
+        :param site_id: The site ID.
+        :type site_id: str
+        :param list_id: The list ID.
+        :type list_id: str
+        :param item_id: The item ID.
+        :type item_id: str
+        :param version_id: The version label, e.g. "3.0".
+        :type version_id: str
+        :return: Version resource with expanded fields.
+        :rtype: dict
+        """
+        url = (
+            f"{self._graph_base_url}{site_id}/lists/{list_id}"
+            f"/items/{item_id}/versions/{version_id}"
+        )
+        response = await self._request(
+            method="GET",
+            url=url,
+            params={"$expand": "fields"},
+            context="get sharepoint list item version",
+        )
+        return response.json()
+
+    async def list_item_version_restore(
+        self, site_id: str, list_id: str, item_id: str, version_id: str
+    ) -> None:
+        """
+        Restore a previous version of a SharePoint list item. This creates a new
+        current version with the old version's contents, existing versions are kept.
+
+        :param site_id: The site ID.
+        :type site_id: str
+        :param list_id: The list ID.
+        :type list_id: str
+        :param item_id: The item ID.
+        :type item_id: str
+        :param version_id: The version label to restore, e.g. "3.0".
+        :type version_id: str
+        """
+        url = (
+            f"{self._graph_base_url}{site_id}/lists/{list_id}"
+            f"/items/{item_id}/versions/{version_id}/restoreVersion"
+        )
+        await self._request(
+            method="POST",
+            url=url,
+            context="restore sharepoint list item version",
+        )
+
+    async def list_item_version_delete(
+        self, site_url: str, list_name: str, item_id: int, version_id: str
+    ) -> None:
+        """
+        Delete a specific version of a SharePoint list item.
+
+        Uses the SharePoint REST API (not Graph), Graph has no version delete.
+
+        :param site_url: The site URL (e.g. https://contoso.sharepoint.com/sites/MySite).
+        :type site_url: str
+        :param list_name: Display name of the SharePoint list.
+        :type list_name: str
+        :param item_id: The list item ID.
+        :type item_id: int
+        :param version_id: The version label to delete, e.g. "3.0" (same format
+            as the ids returned by list_item_versions_return).
+        :type version_id: str
+        """
+        # SharePoint REST addresses versions by integer id: major * 512 + minor
+        major, _, minor = version_id.partition(".")
+        sp_version_id = int(major) * 512 + int(minor or 0)
+
+        escaped_list = str(list_name).replace("'", "''")
+        url = (
+            f"{site_url}/_api/web/lists/getbytitle('{escaped_list}')"
+            f"/items({item_id})/versions({sp_version_id})"
+        )
+        await self._request(
+            method="POST",
+            url=url,
+            token_type="sp",
+            headers={"X-HTTP-Method": "DELETE", "If-Match": "*"},
+            context="delete sharepoint list item version",
         )
 
     async def list_item_attachments_return(
